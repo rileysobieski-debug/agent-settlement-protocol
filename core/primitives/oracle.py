@@ -49,14 +49,26 @@ Full round-trip. `from_dict` rejects unknown `evidence.kind` with
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
-from core.primitives.exceptions import SignatureError, VerdictError
+if TYPE_CHECKING:
+    from core.primitives.node_registry import NodeRegistry
+
+from core.primitives.canonicalizer_registry import (
+    default_canonicalizer_registry,
+    extract_protocol_version,
+)
+from core.primitives.exceptions import (
+    EvaluatorAuthorizationError,
+    SignatureError,
+    VerdictError,
+)
 from core.primitives.identity import (
     Ed25519Keypair,
     Ed25519PublicKey,
@@ -64,6 +76,7 @@ from core.primitives.identity import (
     sign as _identity_sign,
     verify as _identity_verify,
 )
+from core.primitives.signer import LocalKeypairSigner, Signer
 from core.primitives.sla import InterOrgSLA
 from core.primitives.state import FOUNDER_PRINCIPALS
 
@@ -83,6 +96,15 @@ EvidenceKind = Literal[
     "unsupported_schema_kind",
     "unsupported_schema_version",
     "founder_override",
+    # v1b additions -- used by Tier 1 probabilistic evaluators.
+    # evaluator_error: the evaluator raised an exception during scoring.
+    # evaluator_timeout: the evaluator did not respond within the deadline.
+    # schema_pass_with_score: Tier 1 passed schema AND produced a numeric score.
+    # _VALID_EVIDENCE_KINDS (below) is semi-public: evaluator.py imports it
+    # to validate EvaluationOutput at construction time.
+    "evaluator_error",
+    "evaluator_timeout",
+    "schema_pass_with_score",
 ]
 
 # Resolved at module load so `from_dict` can validate without importing
@@ -180,6 +202,11 @@ def _canonical_bytes(
 
     `sort_keys=True` handles recursive key-sorting of nested dicts
     (including `evidence`), matching the SLA canonical idiom.
+
+    This function encodes the companyos-verdict/0.1 canonicalization rules.
+    It is registered into `default_canonicalizer_registry` below so that
+    both sign-time (OracleVerdict.create) and verify-time
+    (OracleVerdict.verify_signature) dispatch through the registry.
     """
     shell = _verdict_shell_dict(verdict, exclude_verdict_hash=exclude_verdict_hash)
     return json.dumps(
@@ -189,6 +216,29 @@ def _canonical_bytes(
         ensure_ascii=False,
         default=_json_default,
     ).encode("utf-8")
+
+
+# Register the v1a canonicalization rules.
+# This runs at module-load time. oracle.py imports the registry (not the
+# reverse), so there is no circular import. Future protocol versions are
+# registered by importing this module and calling
+# default_canonicalizer_registry.register("companyos-verdict/0.x", fn).
+default_canonicalizer_registry.register(
+    "companyos-verdict/0.1",
+    _canonical_bytes,
+)
+
+# Register v1b slot: companyos-verdict/0.2.
+# The 0.2 byte rules are IDENTICAL to 0.1 for now. The version bump exists
+# to prove the registry dispatches correctly and to reserve the slot for
+# real 0.2 canonicalization changes in a future ticket. Tier 1 verdicts
+# (built in B2) will pass protocol_version="companyos-verdict/0.2"
+# explicitly when calling OracleVerdict.create. The default (_PROTOCOL_VERSION_DEFAULT)
+# stays "companyos-verdict/0.1" so existing B0 / v1a code paths are unchanged.
+default_canonicalizer_registry.register(
+    "companyos-verdict/0.2",
+    _canonical_bytes,  # v0.2 byte rules are identical to v0.1 for now
+)
 
 
 # ---------------------------------------------------------------------------
@@ -236,15 +286,16 @@ class OracleVerdict:
         evaluator_did: str,
         evidence: dict,
         issued_at: str,
-        keypair: Ed25519Keypair,
+        signer: "Signer",
         protocol_version: str = _PROTOCOL_VERSION_DEFAULT,
         score: "Decimal | None" = None,
     ) -> "OracleVerdict":
         """Strict factory: validate, hash, sign, and return a frozen verdict.
 
-        `keypair` provides both the signature and the embedded `signer`
-        public key. There is exactly one signer per verdict (unlike the SLA
-        where requester + provider both sign independently).
+        `signer` provides both the signature and the embedded `signer`
+        public key via its `.public_key` property and `.sign()` method.
+        There is exactly one signer per verdict (unlike the SLA where
+        requester + provider both sign independently).
 
         `verdict_hash` is the sha256 hex digest of the canonical bytes with
         BOTH `signature` and `verdict_hash` excluded. Sign the same canonical
@@ -276,9 +327,9 @@ class OracleVerdict:
             )
         if not isinstance(issued_at, str) or not issued_at:
             raise ValueError("issued_at must be a non-empty string")
-        if not isinstance(keypair, Ed25519Keypair):
+        if not isinstance(signer, Signer):
             raise TypeError(
-                f"keypair must be an Ed25519Keypair, got {type(keypair).__name__}"
+                f"signer must be a Signer, got {type(signer).__name__}"
             )
         if score is not None and not isinstance(score, Decimal):
             raise TypeError(
@@ -301,20 +352,27 @@ class OracleVerdict:
             "evaluator_did": evaluator_did,
             "evidence": evidence,
             # verdict_hash placeholder excluded below
-            "signer": keypair.public_key,
-            # signature excluded by _canonical_bytes
+            "signer": signer.public_key,
+            # signature excluded by canonicalizer
             "issued_at": issued_at,
             "protocol_version": protocol_version,
             "score": score,
         }
-        body = _canonical_bytes(shell, exclude_verdict_hash=True)
+
+        # Protocol-constant step (ruling 20): read protocol_version from the
+        # shell BEFORE invoking any canonicalizer. The version parse is
+        # protocol-constant; the canonicalizer is protocol-varying.
+        _version = extract_protocol_version(shell)
+        canonicalize = default_canonicalizer_registry.get(_version)
+
+        body = canonicalize(shell, exclude_verdict_hash=True)
         verdict_hash = hashlib.sha256(body).hexdigest()
 
         # Include verdict_hash in the bytes that get signed so the signature
         # commits to the hash (and therefore to all content fields).
         shell_with_hash = dict(shell, verdict_hash=verdict_hash)
-        signing_body = _canonical_bytes(shell_with_hash, exclude_verdict_hash=False)
-        sig = _identity_sign(keypair, signing_body)
+        signing_body = canonicalize(shell_with_hash, exclude_verdict_hash=False)
+        sig = signer.sign(signing_body)
 
         return cls(
             sla_id=sla_id,
@@ -324,7 +382,7 @@ class OracleVerdict:
             evaluator_did=evaluator_did,
             evidence=evidence,
             verdict_hash=verdict_hash,
-            signer=keypair.public_key,
+            signer=signer.public_key,
             signature=sig,
             issued_at=issued_at,
             protocol_version=protocol_version,
@@ -334,47 +392,96 @@ class OracleVerdict:
     # -----------------------------------------------------------------------
     # Signature verification
     # -----------------------------------------------------------------------
-    def verify_signature(self) -> None:
+    def verify_signature(
+        self,
+        registry: "NodeRegistry | None" = None,
+    ) -> None:
         """Verify the embedded Ed25519 signature over canonical bytes.
 
         Recomputes canonical bytes (signature excluded, verdict_hash
         included) and checks the signature against `self.signer`.
 
+        Parameters
+        ----------
+        registry:
+            Optional `NodeRegistry`. When `None` (the default), the method
+            performs only the v1a checks: signer-consistency and
+            cryptographic signature verification. This preserves backward
+            compatibility for all existing callers.
+
+            When a registry is provided, a third check is added AFTER the
+            cryptographic verify succeeds:
+              1. Resolve `self.evaluator_did` via `registry.get(did)`.
+                 If the DID is not registered, raises
+                 `SignatureError("unknown evaluator DID: <did>")`.
+              2. Compare the registered pubkey against `self.signer`.
+                 If they differ, raises
+                 `SignatureError("evaluator pubkey does not match
+                 registered pubkey for <did>")`.
+
+            The registry check runs LAST so that a tampered verdict
+            (whose signature fails the cryptographic check) surfaces as
+            "signature failed verification", not "unknown DID", even when
+            both failures would apply.
+
         Raises:
             SignatureError: if the signer embedded in `self.signature`
-                does not match `self.signer`, or if cryptographic
-                verification fails (tampered fields, wrong keypair, etc.).
+                does not match `self.signer`, if cryptographic
+                verification fails (tampered fields, wrong keypair, etc.),
+                or (when registry is provided) if the evaluator_did is
+                unknown or its registered pubkey does not match
+                `self.signer`.
 
-        v1a scope limits (see ORACLE.md section (e)):
+        v1b gap status:
 
-        - No NodeRegistry lookup. This method proves a keypair signed
-          these bytes; it does NOT prove the keypair is authorized to
-          sign AS `self.evaluator_did`. See
-          `tests/test_oracle_adversarial.py::TestKnownV1aGaps`. v1b
-          must close this by resolving evaluator_did through the
-          NodeRegistry and rejecting on pubkey mismatch.
-        - Protocol-version forward-compat. Canonicalization rules live
-          on the current module. If v1b changes those rules, historical
-          v1a verdicts (protocol_version == "companyos-verdict/0.1")
-          will fail verification under the new rules. v1b should
-          dispatch byte derivation through a version-keyed canonicalizer
-          registry so archived verdicts remain auditable.
+        - NodeRegistry gap: CLOSED when registry is passed. Callers that
+          supply a NodeRegistry get evaluator_did -> pubkey binding
+          verification. Callers that pass no registry retain v1a behavior.
+        - Protocol-version forward-compat: OPEN (deferred to v1c).
+          If v1c changes canonicalization rules, historical v1a verdicts
+          (protocol_version == "companyos-verdict/0.1") will fail
+          verification under the new rules. v1c should dispatch byte
+          derivation through a version-keyed canonicalizer registry so
+          archived verdicts remain auditable.
         """
-        # Signer consistency: the pubkey in the Signature must equal the
-        # top-level `signer` field. This prevents signature/signer drift
+        # Step 1: Signer consistency. The pubkey in the Signature must equal
+        # the top-level `signer` field. This prevents signature/signer drift
         # where someone swaps one field without the other.
         if self.signature.signer != self.signer:
             raise SignatureError(
                 "signature.signer does not match top-level signer field"
             )
 
+        # Step 2: Cryptographic verify. Protocol-constant step (ruling 20):
+        # read protocol_version from the verdict BEFORE invoking any
+        # canonicalizer. The version parse is protocol-constant; the
+        # canonicalizer is protocol-varying. Unknown protocol_version raises
+        # ValueError (not SignatureError).
+        _version = self.protocol_version
+        canonicalize = default_canonicalizer_registry.get(_version)
+
         # Recompute the bytes that were signed in `create`: canonical bytes
         # with verdict_hash included and signature excluded.
-        signing_body = _canonical_bytes(self, exclude_verdict_hash=False)
+        signing_body = canonicalize(self, exclude_verdict_hash=False)
         if not _identity_verify(self.signature, signing_body):
             raise SignatureError(
                 "OracleVerdict signature failed cryptographic verification"
             )
+
+        # Step 3 (registry mode only): DID -> pubkey binding check.
+        # Runs after crypto verify so tamper failures surface before DID errors.
+        if registry is not None:
+            try:
+                registered_pubkey = registry.get(self.evaluator_did)
+            except KeyError:
+                raise SignatureError(
+                    f"unknown evaluator DID: {self.evaluator_did}"
+                )
+            if registered_pubkey != self.signer:
+                raise SignatureError(
+                    f"evaluator pubkey does not match registered pubkey "
+                    f"for {self.evaluator_did}"
+                )
 
     # -----------------------------------------------------------------------
     # Serialization
@@ -501,6 +608,7 @@ class Oracle:
         node_did: str,
         node_keypair: Ed25519Keypair,
         schema_verifier: "SchemaVerifier",
+        evaluator_timeout_sec: int = 30,
     ) -> None:
         if not isinstance(node_did, str) or not node_did.strip():
             raise ValueError("node_did must be a non-empty string")
@@ -509,9 +617,12 @@ class Oracle:
                 f"node_keypair must be an Ed25519Keypair, "
                 f"got {type(node_keypair).__name__}"
             )
+        if not isinstance(evaluator_timeout_sec, int) or evaluator_timeout_sec <= 0:
+            raise ValueError("evaluator_timeout_sec must be a positive int")
         self.node_did = node_did
         self.node_keypair = node_keypair
         self.schema_verifier = schema_verifier
+        self.evaluator_timeout_sec = evaluator_timeout_sec
 
     def evaluate_tier0(
         self,
@@ -556,7 +667,7 @@ class Oracle:
             evaluator_did=self.node_did,
             evidence=evidence,
             issued_at=issued_at,
-            keypair=self.node_keypair,
+            signer=LocalKeypairSigner(self.node_keypair),
         )
 
     def founder_override(
@@ -564,14 +675,14 @@ class Oracle:
         prior_verdict: OracleVerdict,
         result: OracleResult,
         reason: str,
-        founder_keypair: Ed25519Keypair,
+        founder_signer: "Signer",
         *,
         founder_identity: str,
     ) -> OracleVerdict:
         """Issue a Tier 3 founder-arbitration verdict that supersedes a prior verdict.
 
         The prior verdict's `artifact_hash` and `sla_id` are carried forward.
-        The verdict is signed by `founder_keypair`, not `self.node_keypair`,
+        The verdict is signed by `founder_signer`, not `self.node_keypair`,
         so the cryptographic signer is the founder. `evaluator_did` is still
         `self.node_did` (the node processing the override).
 
@@ -584,8 +695,10 @@ class Oracle:
             The new result to assert (e.g. "accepted" to reverse a rejection).
         reason:
             A non-empty human-readable rationale for the override.
-        founder_keypair:
-            The founder's Ed25519 keypair. Used to sign the verdict.
+        founder_signer:
+            A `Signer` instance (e.g. `LocalKeypairSigner(keypair)`) used to
+            sign the verdict. Passing a raw `Ed25519Keypair` raises a
+            `TypeError` with a clear migration message.
         founder_identity:
             A string identity claim checked against `FOUNDER_PRINCIPALS`.
             Raises `SignatureError` if not present in that set.
@@ -597,11 +710,20 @@ class Oracle:
 
         Raises
         ------
+        TypeError
+            If a raw `Ed25519Keypair` is passed as `founder_signer` (clean
+            break -- wrap it in `LocalKeypairSigner(keypair)` instead).
         ValueError
             If `reason` is empty or whitespace-only.
         SignatureError
             If `founder_identity` is not in FOUNDER_PRINCIPALS.
         """
+        # Guard against callers passing a raw keypair (pre-v1b call shape).
+        if isinstance(founder_signer, Ed25519Keypair):
+            raise TypeError(
+                "Oracle.founder_override now requires a Signer. "
+                "Wrap your Ed25519Keypair in LocalKeypairSigner(keypair)."
+            )
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reason must be a non-empty string")
         if founder_identity not in FOUNDER_PRINCIPALS:
@@ -623,6 +745,219 @@ class Oracle:
             evaluator_did=self.node_did,
             evidence=evidence,
             issued_at=issued_at,
-            keypair=founder_keypair,
+            signer=founder_signer,
+        )
+
+    def evaluate_tier1(
+        self,
+        sla: "InterOrgSLA",
+        artifact_bytes: bytes,
+        *,
+        evaluator: "PrimaryEvaluator",
+        artifact_properties: dict | None = None,
+    ) -> OracleVerdict:
+        """Run Tier 1 (probabilistic) evaluation and return a signed verdict.
+
+        Authorization checks (run before calling the evaluator):
+          1. Canonical hash check: if `sla.canonical_evaluator_hash` is set,
+             it MUST equal `evaluator.canonical_hash`; else raises
+             `EvaluatorAuthorizationError`.
+          2. Counterparty check: `evaluator.evaluator_did` must not equal
+             `sla.requester_node_did` or `sla.provider_node_did`; else raises
+             `EvaluatorAuthorizationError`.
+
+        Mechanical gate: delegates to `SchemaVerifier.verify`. If the schema
+        result is not "accepted", returns a Tier 0 verdict immediately (the
+        evaluator is NOT called). The returned verdict's evidence carries
+        `tier1_skipped_via_mechanical_fail: true`.
+
+        Evaluator call: wrapped in a thread-based wall-clock timeout
+        (`self.evaluator_timeout_sec`). On timeout, returns a refunded verdict
+        with `evidence.kind = "evaluator_timeout"`.
+
+        Parameters
+        ----------
+        sla:
+            The InterOrgSLA governing this delivery.
+        artifact_bytes:
+            Raw bytes of the delivered artifact.
+        evaluator:
+            A `PrimaryEvaluator` instance to call after the mechanical gate.
+        artifact_properties:
+            Optional dict for binary artifacts. Passed to both the schema
+            verifier and the evaluator unchanged.
+
+        Returns
+        -------
+        OracleVerdict
+            A signed Tier 1 verdict. `evaluator_did` is set to
+            `evaluator.evaluator_did`.
+
+        Raises
+        ------
+        EvaluatorAuthorizationError
+            If the canonical hash check or counterparty check fails.
+        """
+        # Lazy import to avoid circular at module load time.
+        from core.primitives.evaluator import PrimaryEvaluator  # noqa: PLC0415
+
+        # ------------------------------------------------------------------
+        # Authorization checks (before touching the artifact or schema)
+        # ------------------------------------------------------------------
+        canonical_hash_required = sla.canonical_evaluator_hash
+        if canonical_hash_required:
+            if evaluator.canonical_hash != canonical_hash_required:
+                raise EvaluatorAuthorizationError(
+                    f"evaluator canonical_hash {evaluator.canonical_hash!r} "
+                    f"does not match SLA canonical_evaluator_hash "
+                    f"{canonical_hash_required!r}"
+                )
+
+        if evaluator.evaluator_did == sla.requester_node_did:
+            raise EvaluatorAuthorizationError(
+                f"evaluator_did {evaluator.evaluator_did!r} must not equal "
+                f"requester_node_did {sla.requester_node_did!r}"
+            )
+        if evaluator.evaluator_did == sla.provider_node_did:
+            raise EvaluatorAuthorizationError(
+                f"evaluator_did {evaluator.evaluator_did!r} must not equal "
+                f"provider_node_did {sla.provider_node_did!r}"
+            )
+
+        # ------------------------------------------------------------------
+        # Mechanical gate: Tier 0 schema check
+        # ------------------------------------------------------------------
+        artifact_hash = hashlib.sha256(artifact_bytes).hexdigest()
+        issued_at = _datetime_now_utc_z()
+
+        schema_result, schema_evidence = self.schema_verifier.verify(
+            sla, artifact_bytes, artifact_properties=artifact_properties
+        )
+
+        if schema_result != "accepted":
+            # Mechanical fail: return a Tier 0 verdict; evaluator not called.
+            tier0_evidence = dict(schema_evidence)
+            tier0_evidence["tier1_skipped_via_mechanical_fail"] = True
+            return OracleVerdict.create(
+                sla_id=sla.sla_id,
+                artifact_hash=artifact_hash,
+                tier=0,
+                result=schema_result,
+                evaluator_did=self.node_did,
+                evidence=tier0_evidence,
+                issued_at=issued_at,
+                signer=LocalKeypairSigner(self.node_keypair),
+            )
+
+        # ------------------------------------------------------------------
+        # Evaluator call with wall-clock timeout
+        # ------------------------------------------------------------------
+        node_signer = LocalKeypairSigner(self.node_keypair)
+
+        def _call_evaluator():
+            return evaluator.evaluate(
+                sla, artifact_bytes, artifact_properties=artifact_properties
+            )
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(_call_evaluator)
+                output = future.result(timeout=self.evaluator_timeout_sec)
+        except concurrent.futures.TimeoutError:
+            timeout_evidence = {
+                "kind": "evaluator_timeout",
+                "detail": f"evaluator exceeded {self.evaluator_timeout_sec}s",
+            }
+            return OracleVerdict.create(
+                sla_id=sla.sla_id,
+                artifact_hash=artifact_hash,
+                tier=1,
+                result="refunded",
+                evaluator_did=evaluator.evaluator_did,
+                evidence=timeout_evidence,
+                issued_at=issued_at,
+                signer=node_signer,
+                protocol_version="companyos-verdict/0.2",
+                score=Decimal("0"),
+            )
+
+        # ------------------------------------------------------------------
+        # Build Tier 1 verdict from evaluator output
+        # ------------------------------------------------------------------
+        tier1_evidence = {
+            "kind": output.evidence["kind"],
+            "evaluator_canonical_hash": output.evaluator_canonical_hash,
+        }
+        # Carry through any additional keys the evaluator included
+        # (e.g. evaluator_error detail for refunded outputs).
+        for key, value in output.evidence.items():
+            if key != "kind":
+                tier1_evidence[key] = value
+
+        return OracleVerdict.create(
+            sla_id=sla.sla_id,
+            artifact_hash=artifact_hash,
+            tier=1,
+            result=output.result,
+            evaluator_did=evaluator.evaluator_did,
+            evidence=tier1_evidence,
+            issued_at=issued_at,
+            signer=node_signer,
+            protocol_version="companyos-verdict/0.2",
+            score=output.score,
+        )
+
+    def evaluate(
+        self,
+        sla: "InterOrgSLA",
+        artifact_bytes: bytes,
+        *,
+        evaluator: "PrimaryEvaluator | None" = None,
+        artifact_properties: dict | None = None,
+    ) -> OracleVerdict:
+        """Convenience dispatcher: routes to Tier 1 or Tier 0 based on SLA.
+
+        If `sla.primary_evaluator_did` is set (non-empty string), calls
+        `evaluate_tier1` with the supplied `evaluator`. If it is None or
+        empty, calls `evaluate_tier0`.
+
+        Parameters
+        ----------
+        sla:
+            The InterOrgSLA governing this delivery.
+        artifact_bytes:
+            Raw bytes of the delivered artifact.
+        evaluator:
+            Required when `sla.primary_evaluator_did` is set. Ignored
+            (and may be None) when routing to Tier 0.
+        artifact_properties:
+            Optional dict passed through to the chosen tier unchanged.
+
+        Returns
+        -------
+        OracleVerdict
+
+        Raises
+        ------
+        ValueError
+            If Tier 1 is selected but `evaluator` is None.
+        EvaluatorAuthorizationError
+            Propagated from `evaluate_tier1` on authorization failures.
+        """
+        if sla.primary_evaluator_did:
+            if evaluator is None:
+                raise ValueError(
+                    "evaluator is required when sla.primary_evaluator_did is set"
+                )
+            return self.evaluate_tier1(
+                sla,
+                artifact_bytes,
+                evaluator=evaluator,
+                artifact_properties=artifact_properties,
+            )
+        return self.evaluate_tier0(
+            sla,
+            artifact_bytes,
+            artifact_properties=artifact_properties,
         )
 

@@ -18,6 +18,7 @@ import _bootstrap  # noqa: F401
 
 from core.primitives.identity import Ed25519Keypair
 from core.primitives.money import Money
+from core.primitives.signer import LocalKeypairSigner
 
 from researcher_loop import (
     PROVIDER_DID,
@@ -88,7 +89,7 @@ def test_tier3_founder_override_accepted(tmp_path):
         tier0_verdict,
         result="accepted",
         reason="ops discretion -- provider delivered acceptable output verbally",
-        founder_keypair=founder_kp,
+        founder_signer=LocalKeypairSigner(founder_kp),
         founder_identity="founder",
     )
 
@@ -156,7 +157,7 @@ def test_tier3_override_evidence_carries_prior_hash(tmp_path):
         tier0,
         result="accepted",
         reason="chain-check",
-        founder_keypair=founder_kp,
+        founder_signer=LocalKeypairSigner(founder_kp),
         founder_identity="founder",
     )
 

@@ -21,6 +21,7 @@ from decimal import Decimal
 
 import pytest
 
+from core.primitives.canonicalizer_registry import default_canonicalizer_registry
 from core.primitives.exceptions import SignatureError, VerdictError
 from core.primitives.identity import (
     Ed25519Keypair,
@@ -31,6 +32,7 @@ from core.primitives.oracle import (
     OracleVerdict,
     _canonical_bytes,
 )
+from core.primitives.signer import LocalKeypairSigner
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +58,7 @@ def _base_kwargs(keypair: Ed25519Keypair) -> dict:
         "evaluator_did": "did:companyos:oracle-node-001",
         "evidence": {"kind": "schema_pass", "detail": "all fields validated"},
         "issued_at": "2026-04-21T12:00:00Z",
-        "keypair": keypair,
+        "signer": LocalKeypairSigner(keypair),
     }
 
 
@@ -151,10 +153,11 @@ class TestConstruction:
         with pytest.raises(TypeError, match="score"):
             OracleVerdict.create(**kwargs)
 
-    def test_wrong_keypair_type_rejected(self, keypair):
+    def test_wrong_signer_type_rejected(self, keypair):
+        """Passing a non-Signer object as `signer` raises TypeError."""
         kwargs = _base_kwargs(keypair)
-        kwargs["keypair"] = keypair.public_key  # pubkey, not keypair
-        with pytest.raises(TypeError, match="keypair"):
+        kwargs["signer"] = keypair.public_key  # Ed25519PublicKey is not a Signer
+        with pytest.raises(TypeError, match="signer"):
             OracleVerdict.create(**kwargs)
 
 
@@ -450,6 +453,29 @@ class TestRoundTrip:
 # Protocol version
 # ---------------------------------------------------------------------------
 class TestProtocolVersion:
+    @pytest.fixture(autouse=True)
+    def register_v02(self):
+        """Register a passthrough 0.2 canonicalizer so tests that create a
+        verdict with protocol_version="companyos-verdict/0.2" work correctly.
+        The passthrough uses the same rules as 0.1 -- these tests only care
+        that the version string is stored and that it participates in the hash,
+        not that the bytes differ.
+
+        Save/restore pattern: oracle.py registers the real v0.2 canonicalizer
+        at module-load time. This fixture must restore it after each test so
+        downstream tests that depend on the real v0.2 registration continue to
+        work (e.g. Oracle.evaluate_tier1 which issues companyos-verdict/0.2).
+        """
+        prior = default_canonicalizer_registry._registry.get("companyos-verdict/0.2")
+        default_canonicalizer_registry.register(
+            "companyos-verdict/0.2", _canonical_bytes
+        )
+        yield
+        if prior is not None:
+            default_canonicalizer_registry._registry["companyos-verdict/0.2"] = prior
+        else:
+            default_canonicalizer_registry._registry.pop("companyos-verdict/0.2", None)
+
     def test_default_protocol_version_populated(self, keypair):
         v = OracleVerdict.create(**_base_kwargs(keypair))
         assert v.protocol_version == "companyos-verdict/0.1"

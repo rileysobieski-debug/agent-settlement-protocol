@@ -113,6 +113,40 @@ class ChallengeError(SettlementError):
     """
 
 
+class ChallengeWindowError(SettlementError):
+    """Raised when a challenge-window constraint is violated.
+
+    Three distinct cases share this type (callers inspect the message to
+    distinguish them):
+      - Challenge window still open: `release_pending_verdict` was called
+        on a Tier 1 verdict before the challenge window elapsed and no
+        challenge has been raised and resolved.
+      - Unresolved challenge blocks release: a `challenge_raised` event
+        exists for this verdict with no subsequent `challenge_resolved`
+        event, so the release cannot proceed.
+      - Challenge issued after window elapsed: `raise_challenge` was
+        called with an `issued_at` timestamp beyond the permitted window
+        (Ruling 16).
+    """
+
+
+class EvaluatorAuthorizationError(SettlementError):
+    """An evaluator failed one or more authorization checks before scoring.
+
+    Raised by `Oracle.evaluate_tier1` when:
+      - The evaluator's `canonical_hash` does not match the
+        `canonical_evaluator_hash` pinned in the SLA.
+      - The evaluator's `evaluator_did` equals the SLA's
+        `requester_node_did` or `provider_node_did` (counterparty
+        conflict: a party to the contract cannot also be its evaluator).
+
+    Distinct from `SignatureError` (which covers bad cryptography) and
+    `VerdictError` (which covers structural verdict failures). Callers
+    that want to distinguish a hash mismatch from a counterparty conflict
+    should inspect the message; the exception type covers both.
+    """
+
+
 __all__ = [
     "SettlementError",
     "AssetMismatchError",
@@ -123,4 +157,6 @@ __all__ = [
     "SignatureError",
     "VerdictError",
     "ChallengeError",
+    "ChallengeWindowError",
+    "EvaluatorAuthorizationError",
 ]
