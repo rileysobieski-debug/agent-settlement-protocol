@@ -1,0 +1,6 @@
+pynacl>=1.5
+jsonschema>=4.0
+hypothesis>=6.0
+anthropic
+pytest
+PyYAML

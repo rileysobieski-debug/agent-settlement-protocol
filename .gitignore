@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env
+
+# Tooling caches
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local working artifacts
+logs/
+*.log
+review-bundle/
+v1a-review-bundle/
+v1b-review-bundle/
+v1-review-bundle/
+
+# Secrets (belt-and-suspenders)
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Worktrees
+.worktrees/

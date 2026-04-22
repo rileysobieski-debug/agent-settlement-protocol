@@ -1,0 +1,10 @@
+# Sim dependencies. The sim imports `core.primitives.*` from the sibling
+# company-os package via _bootstrap.py, so anything company-os pulls in
+# (PyYAML, pynacl or cryptography for Ed25519, pytest) is also required.
+pydantic>=2.0.0
+PyYAML>=6.0
+pynacl>=1.5
+# Fallback signing backend if pynacl is unavailable:
+cryptography>=41.0
+# Test runner (used by tests/).
+pytest>=7.0
